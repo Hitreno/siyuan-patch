@@ -12,4 +12,8 @@ if source.count('mac:\n') != 1 or source.count('afterPack: "./scripts/afterPack.
     raise SystemExit('macOS packaging changed; review before building')
 source = source.replace('mac:\n', 'mac:\n  identity: null\n  notarize: false\n')
 source = source.replace('afterPack: "./scripts/afterPack.js"', 'afterPack: "./scripts/afterPack-adhoc.cjs"')
-config.write_text(source)
+# Models and the source-built runtime are staged before launching electron-builder.
+before_pack = 'beforePack: "./scripts/beforePack.js"\n'
+if source.count(before_pack) != 1:
+    raise SystemExit('Upstream OCR packaging changed; review before building')
+config.write_text(source.replace(before_pack, ''))

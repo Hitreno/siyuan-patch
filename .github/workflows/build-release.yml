@@ -160,7 +160,7 @@ jobs:
     needs: resolve
     if: needs.resolve.outputs.build == 'true'
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 150
     permissions:
       contents: read
     steps:
@@ -182,6 +182,13 @@ jobs:
           [[ $(uname -m) == arm64 ]]
           mkdir -p ../app/kernel-darwin-arm64
           go build -tags 'fts5 sqlcipher' -ldflags '-s -w -X github.com/siyuan-note/siyuan/kernel/util.Mode=prod' -o ../app/kernel-darwin-arm64/SiYuan-Kernel .
+      - name: Build and stage OCR runtime from source
+        run: |
+          bash .github/scripts/build-macos-onnx.sh
+          python3 siyuan/scripts/prepare-ocr.py
+          dest=siyuan/app/stage/ocr/runtime/darwin-arm64
+          mkdir -p "$dest"
+          cp "$RUNNER_TEMP/onnx-macos/"* "$dest/"
       - name: Package and verify ad-hoc signed DMG
         env:
           VERSION: ${{ needs.resolve.outputs.version }}
@@ -234,7 +241,10 @@ jobs:
       - *apply_siyuan
       - name: Build upstream Dockerfile from source
         run: |
+          # The mirror serves the same Microsoft commit, still verified by the Dockerfile.
+          sed -i 's|^git remote add origin https://github.com/microsoft/onnxruntime$|git remote add origin https://github.com/nxp-imx/onnxruntime-imx.git|' siyuan/Dockerfile
           docker build --platform "linux/$ARCH" --build-arg NPM_REGISTRY=https://registry.npmjs.org \
+            --build-arg ONNX_BUILD_PARALLEL=3 \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --label "org.opencontainers.image.version=$VERSION" \
