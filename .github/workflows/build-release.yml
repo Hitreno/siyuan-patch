@@ -159,7 +159,7 @@ jobs:
   macos:
     needs: resolve
     if: needs.resolve.outputs.build == 'true'
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 150
     permissions:
       contents: read
@@ -262,7 +262,7 @@ jobs:
           compression-level: 0
 
   sign:
-    needs: [resolve, android, macos, docker]
+    needs: [resolve, android]
     runs-on: ubuntu-24.04
     environment: android-signing
     permissions: {}
@@ -303,7 +303,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [resolve, sign]
+    needs: [resolve, sign, macos, docker]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

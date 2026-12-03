@@ -4,8 +4,10 @@ image=$1
 version=$2
 name="siyuan-smoke-$GITHUB_RUN_ID"
 trap 'docker rm -fv "$name" >/dev/null 2>&1 || true' EXIT
-# Bypass is only for the disposable test, bound to the runner loopback.
+# Match Compose: the upstream entrypoint requires a mounted workspace.
+# The test container is disposable and bound to loopback only.
 docker run -d --name "$name" -p 127.0.0.1::6806 \
+  -v /siyuan/workspace \
   -e SIYUAN_ACCESS_AUTH_CODE_BYPASS=true "$image" >/dev/null
 port=$(docker port "$name" 6806/tcp | cut -d: -f2)
 base="http://127.0.0.1:$port"
