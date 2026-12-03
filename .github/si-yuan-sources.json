@@ -1,7 +1,7 @@
 {
   "v3.8.12": {
     "siyuan": "c901a60323f3ad22867145f16ace0cface627b5a",
-    "siyuan-android": "af1e64d084e76d89213c58892abf0596434e9b8",
+    "siyuan-android": "af1e64d084e76d89213c588992abf0596434e9b8",
     "patch": "12bd3dee5be1ab2a8d496843502ab94bb5f6c433",
     "siyuan.patch": "af5d5128ac4c27db7c58801a2b00270816324eb44a1155f94c55f27bbccf6582",
     "siyuan-android.patch": "47275b4df69139126fc5f383dc3a31694cd80a787e6b0750eb7bab788b401cea"

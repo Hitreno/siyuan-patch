@@ -17,7 +17,10 @@ else
 fi
 
 for repo in "$upstream" "$patch_repo"; do
-  [[ $(gh api "repos/$repo/releases/tags/$version" | valid_release) == "$version" ]]
+  if [[ $(gh api "repos/$repo/releases/tags/$version" | valid_release) != "$version" ]]; then
+    echo "No matching stable release for $repo at $version" >&2
+    exit 1
+  fi
 done
 
 list=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100")
@@ -44,7 +47,10 @@ lock=.github/si-yuan-sources.json
 if jq -e --arg v "$version" 'has($v)' "$lock" >/dev/null; then
   jq -e --arg v "$version" --arg s "$siyuan" --arg a "$android" --arg p "$patch" \
     --arg sh "$siyuan_hash" --arg ah "$android_hash" \
-    '.[$v] == {siyuan:$s, "siyuan-android":$a, patch:$p, "siyuan.patch":$sh, "siyuan-android.patch":$ah}' "$lock" >/dev/null
+    '.[$v] == {siyuan:$s, "siyuan-android":$a, patch:$p, "siyuan.patch":$sh, "siyuan-android.patch":$ah}' "$lock" >/dev/null || {
+    echo "Upstream commits or patch hashes do not match $lock for $version" >&2
+    exit 1
+  }
 fi
 image="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
 {
