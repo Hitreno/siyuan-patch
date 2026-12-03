@@ -219,20 +219,12 @@ jobs:
   docker:
     needs: resolve
     if: needs.resolve.outputs.build == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
       contents: read
     env:
-      ARCH: ${{ matrix.arch }}
+      ARCH: amd64
       VERSION: ${{ needs.resolve.outputs.version }}
     steps:
       - *checkout
@@ -256,8 +248,8 @@ jobs:
         run: docker image save "siyuan-build:$ARCH" | gzip -1 > "$RUNNER_TEMP/image-$ARCH.tar.gz"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: image-${{ matrix.arch }}
-          path: ${{ runner.temp }}/image-${{ matrix.arch }}.tar.gz
+          name: image-amd64
+          path: ${{ runner.temp }}/image-amd64.tar.gz
           if-no-files-found: error
           compression-level: 0
 
@@ -319,9 +311,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: image-*
+          name: image-amd64
           path: images
-          merge-multiple: true
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: signed-android
@@ -330,22 +321,16 @@ jobs:
         with:
           name: macos
           path: release
-      - name: Publish multi-arch image to GHCR
+      - name: Publish AMD64 image to GHCR
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          for arch in amd64 arm64; do
-            docker load -i "images/image-$arch.tar.gz"
-            tag="$IMAGE:$VERSION-$arch-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-            docker tag "siyuan-build:$arch" "$tag"
-            docker push "$tag"
-          done
-          docker buildx imagetools create --tag "$IMAGE:$VERSION" \
-            "$IMAGE:$VERSION-amd64-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
-            "$IMAGE:$VERSION-arm64-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          docker buildx imagetools inspect --raw "$IMAGE:$VERSION" | \
-            jq -e '([.manifests[].platform | select(.os == "linux") | .architecture] | sort) == ["amd64", "arm64"]'
+          docker load -i images/image-amd64.tar.gz
+          platform=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' siyuan-build:amd64)
+          [[ $platform == linux/amd64 ]]
+          docker tag siyuan-build:amd64 "$IMAGE:$VERSION"
+          docker push "$IMAGE:$VERSION"
           image_digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" | awk '$1 == "Digest:" && !seen++ {print $2}')
           [[ $image_digest =~ ^sha256:[a-f0-9]{64}$ ]]
           echo "IMAGE_DIGEST=$image_digest" >> "$GITHUB_ENV"
@@ -365,7 +350,7 @@ jobs:
             printf '* [Android](https://github.com/siyuan-note/siyuan-android/tree/%s)\n' "$ANDROID_SHA"
             printf '* [Patch diff](https://github.com/demoshang/siyuan-patch/tree/%s/patches)\n' "$PATCH_SHA"
             printf '* [CI](%s/%s/actions/runs/%s)\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
-            printf '\nDocker: `%s:%s` (linux/amd64 and linux/arm64)\n\n' "$IMAGE" "$VERSION"
+            printf '\nDocker: `%s:%s` (linux/amd64)\n\n' "$IMAGE" "$VERSION"
             printf 'Digest: `%s@%s`\n\n' "$IMAGE" "$IMAGE_DIGEST"
             printf 'macOS: ad-hoc signed, not notarized. See README before opening.\n'
           } > "$RUNNER_TEMP/release-notes.md"

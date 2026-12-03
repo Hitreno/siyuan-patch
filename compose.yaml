@@ -1,6 +1,7 @@
 services:
   siyuan:
     image: ghcr.io/hitreno/siyuan-patch:${SIYUAN_VERSION:-v3.8.12}
+    platform: linux/amd64
     restart: unless-stopped
     environment:
       SIYUAN_ACCESS_AUTH_CODE: ${SIYUAN_ACCESS_AUTH_CODE:?Set an access code}

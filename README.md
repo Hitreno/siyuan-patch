@@ -4,7 +4,7 @@
 
 - **Android ARM64**: APK с постоянным ключом этого форка. Пакет `org.b3log.siyuan.debug` следует исходному патчу. Для обновления поверх существующего приложения Android требует тот же сертификат; перед заменой чужой сборки экспортируйте данные.
 - **macOS ARM64**: DMG с ad-hoc подписью без нотариализации Apple. Проверьте SHA256, скопируйте `SiYuan.app` в `/Applications` и, если Gatekeeper блокирует первый запуск, используйте «Конфиденциальность и безопасность → Всё равно открыть». Не отключайте Gatekeeper целиком. Quick Look может быть ограничен без Apple Team ID.
-- **Docker**: один тег версии в `ghcr.io/hitreno/siyuan-patch` для `linux/amd64` и `linux/arm64`.
+- **Docker**: образ в `ghcr.io/hitreno/siyuan-patch` только для `linux/amd64`.
 
 Скачайте `SHA256SUMS` рядом с APK и DMG и проверьте `shasum -a 256 -c SHA256SUMS`. В `sources.json` указаны точные коммиты SiYuan, Android, патча, workflow, хеши обоих патчей и digest образа.
 
