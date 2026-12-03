@@ -1,0 +1,376 @@
+# yamllint disable rule:line-length
+name: Build and publish SiYuan Patch
+on:
+  schedule:
+    - cron: '37 5 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Stable tag (e.g. v3.8.12); empty checks latest
+        type: string
+        required: false
+
+permissions: {}
+defaults:
+  run:
+    shell: bash
+concurrency:
+  group: siyuan-release
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      build: ${{ steps.resolve.outputs.build }}
+      version: ${{ steps.resolve.outputs.version }}
+      siyuan: ${{ steps.resolve.outputs.siyuan }}
+      android: ${{ steps.resolve.outputs.android }}
+      patch: ${{ steps.resolve.outputs.patch }}
+      siyuan_hash: ${{ steps.resolve.outputs.siyuan_hash }}
+      android_hash: ${{ steps.resolve.outputs.android_hash }}
+      image: ${{ steps.resolve.outputs.image }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: bash .github/scripts/resolve-release.sh
+
+  android:
+    needs: resolve
+    if: needs.resolve.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      NDK_VERSION: '28.2.13676358'
+      BUILD_TOOLS: '36.0.0'
+    steps:
+      - &checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - &checkout_patch
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: demoshang/siyuan-patch
+          ref: ${{ needs.resolve.outputs.patch }}
+          path: patch-source
+          persist-credentials: false
+      - &checkout_siyuan
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: siyuan-note/siyuan
+          ref: ${{ needs.resolve.outputs.siyuan }}
+          path: siyuan
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: siyuan-note/siyuan-android
+          ref: ${{ needs.resolve.outputs.android }}
+          path: siyuan-android
+          persist-credentials: false
+      - &apply_siyuan
+        name: Validate and apply SiYuan patch
+        env:
+          PATCH_HASH: ${{ needs.resolve.outputs.siyuan_hash }}
+        run: bash .github/scripts/apply-patch.sh siyuan "$PATCH_HASH"
+      - name: Validate and apply Android patch
+        env:
+          PATCH_HASH: ${{ needs.resolve.outputs.android_hash }}
+        run: |
+          bash .github/scripts/apply-patch.sh siyuan-android "$PATCH_HASH"
+          python3 .github/scripts/android-unsigned.py
+      - &setup_go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: siyuan/kernel/go.mod
+          cache: false
+      - &setup_node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+      - &build_ui
+        name: Build UI from locked dependencies
+        working-directory: siyuan/app
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: |
+          pnpm_version=$(node -p 'require("./package.json").packageManager')
+          [[ $pnpm_version =~ ^pnpm@[0-9]+[.][0-9]+[.][0-9]+$ ]]
+          npm install --global --allow-scripts=pnpm "$pnpm_version"
+          pnpm install --frozen-lockfile
+          pnpm run build
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install Android SDK and NDK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;$BUILD_TOOLS" "ndk;$NDK_VERSION"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+      - name: Build Android kernel AAR for ARM64
+        working-directory: siyuan/kernel
+        run: |
+          mobile_version=$(go list -m -f '{{.Version}}' golang.org/x/mobile)
+          go install "golang.org/x/mobile/cmd/gomobile@$mobile_version"
+          go install "golang.org/x/mobile/cmd/gobind@$mobile_version"
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          out="$GITHUB_WORKSPACE/siyuan-android/app/libs/kernel.aar"
+          mkdir -p "$(dirname "$out")"
+          gomobile bind -tags 'fts5 sqlcipher' -ldflags '-s -w' -o "$out" -target android/arm64 -androidapi 26 ./mobile/
+      - name: Package assets and assemble unsigned APK
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          assets="$GITHUB_WORKSPACE/siyuan-android/app/src/main/assets"
+          mkdir -p "$assets"
+          (cd siyuan/app && zip -qr "$assets/app.zip" appearance guide stage changelogs)
+          cd siyuan-android
+          sed -i '/maven.aliyun.com/d' build.gradle
+          bash ./gradlew --no-daemon :app:assembleOfficialDebug
+          shopt -s nullglob
+          apks=(app/build/outputs/apk/official/debug/*.apk)
+          [[ ${#apks[@]} == 1 ]]
+          sdk="$ANDROID_HOME/build-tools/$BUILD_TOOLS"
+          if "$sdk/apksigner" verify "${apks[0]}" >/dev/null 2>&1; then
+            echo 'Gradle unexpectedly signed the APK' >&2
+            exit 1
+          fi
+          "$sdk/aapt" dump badging "${apks[0]}" > "$RUNNER_TEMP/apk-badging"
+          grep -Fx "native-code: 'arm64-v8a'" "$RUNNER_TEMP/apk-badging"
+          grep -F "versionName='${VERSION#v}'" "$RUNNER_TEMP/apk-badging"
+          mkdir -p "$RUNNER_TEMP/android"
+          cp "${apks[0]}" "$RUNNER_TEMP/android/unsigned.apk"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: unsigned-android
+          path: ${{ runner.temp }}/android/unsigned.apk
+          if-no-files-found: error
+
+  macos:
+    needs: resolve
+    if: needs.resolve.outputs.build == 'true'
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - *checkout
+      - *checkout_patch
+      - *checkout_siyuan
+      - *apply_siyuan
+      - *setup_go
+      - *setup_node
+      - *build_ui
+      - name: Build macOS ARM64 kernel
+        working-directory: siyuan/kernel
+        env:
+          CGO_ENABLED: '1'
+          GOOS: darwin
+          GOARCH: arm64
+          MACOSX_DEPLOYMENT_TARGET: '12.0'
+        run: |
+          [[ $(uname -m) == arm64 ]]
+          mkdir -p ../app/kernel-darwin-arm64
+          go build -tags 'fts5 sqlcipher' -ldflags '-s -w -X github.com/siyuan-note/siyuan/kernel/util.Mode=prod' -o ../app/kernel-darwin-arm64/SiYuan-Kernel .
+      - name: Package and verify ad-hoc signed DMG
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          python3 .github/scripts/macos-adhoc.py
+          cp .github/scripts/afterPack-adhoc.cjs siyuan/app/scripts/
+          cd siyuan/app
+          pnpm exec electron-builder --arm64 --mac --config electron-builder-darwin-arm64.yml --publish=never
+          dmg="build/siyuan-${VERSION#v}-mac-arm64.dmg"
+          if [[ ! -f $dmg ]]; then dmg="build/siyuan-${VERSION#v}-darwin-arm64.dmg"; fi
+          hdiutil verify "$dmg"
+          mount=$(mktemp -d)
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$dmg"
+          trap 'hdiutil detach "$mount"; rmdir "$mount"' EXIT
+          app="$mount/SiYuan.app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign --display --verbose=4 "$app" 2>&1 | grep -Fx 'Signature=adhoc'
+          [[ $(lipo -archs "$app/Contents/MacOS/SiYuan") == arm64 ]]
+          mkdir -p "$RUNNER_TEMP/macos"
+          cp "$dmg" "$RUNNER_TEMP/macos/siyuan-$VERSION-macos-arm64.dmg"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: macos
+          path: ${{ runner.temp }}/macos/*.dmg
+          if-no-files-found: error
+
+  docker:
+    needs: resolve
+    if: needs.resolve.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      ARCH: ${{ matrix.arch }}
+      VERSION: ${{ needs.resolve.outputs.version }}
+    steps:
+      - *checkout
+      - *checkout_patch
+      - *checkout_siyuan
+      - *apply_siyuan
+      - name: Build upstream Dockerfile from source
+        run: |
+          docker build --platform "linux/$ARCH" --build-arg NPM_REGISTRY=https://registry.npmjs.org \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --tag "siyuan-build:$ARCH" siyuan
+          [[ $(docker image inspect --format '{{.Architecture}}' "siyuan-build:$ARCH") == "$ARCH" ]]
+      - name: Smoke-test API and MCP
+        run: bash .github/scripts/smoke-docker.sh "siyuan-build:$ARCH" "$VERSION"
+      - name: Export tested image
+        run: docker image save "siyuan-build:$ARCH" | gzip -1 > "$RUNNER_TEMP/image-$ARCH.tar.gz"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: image-${{ matrix.arch }}
+          path: ${{ runner.temp }}/image-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  sign:
+    needs: [resolve, android, macos, docker]
+    runs-on: ubuntu-24.04
+    environment: android-signing
+    permissions: {}
+    env:
+      VERSION: ${{ needs.resolve.outputs.version }}
+      BUILD_TOOLS: '36.0.0'
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: unsigned-android
+          path: input
+      - name: Prepare official Android build tools
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;$BUILD_TOOLS"'
+      - name: Align, sign, and verify APK
+        env:
+          KEYSTORE: ${{ secrets.KEYSTORE }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -f "$work/debug.jks" "$work/aligned.apk"; rmdir "$work"' EXIT
+          : "${KEYSTORE:?Missing Android keystore}" "${KEYSTORE_PASSWORD:?Missing Android keystore password}"
+          printf '%s' "$KEYSTORE" | base64 --decode > "$work/debug.jks"
+          unset KEYSTORE
+          sdk="$ANDROID_HOME/build-tools/$BUILD_TOOLS"
+          mkdir -p signed
+          apk="signed/siyuan-$VERSION-android-arm64.apk"
+          "$sdk/zipalign" -P 16 -f 4 input/unsigned.apk "$work/aligned.apk"
+          "$sdk/apksigner" sign --ks "$work/debug.jks" --ks-type PKCS12 --ks-key-alias debug \
+            --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEYSTORE_PASSWORD --v4-signing-enabled false \
+            --out "$apk" "$work/aligned.apk"
+          "$sdk/apksigner" verify --verbose --print-certs "$apk"
+          "$sdk/zipalign" -c -P 16 4 "$apk"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: signed-android
+          path: signed/*.apk
+          if-no-files-found: error
+
+  publish:
+    needs: [resolve, sign]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    env:
+      VERSION: ${{ needs.resolve.outputs.version }}
+      IMAGE: ${{ needs.resolve.outputs.image }}
+      SIYUAN_SHA: ${{ needs.resolve.outputs.siyuan }}
+      ANDROID_SHA: ${{ needs.resolve.outputs.android }}
+      PATCH_SHA: ${{ needs.resolve.outputs.patch }}
+      SIYUAN_HASH: ${{ needs.resolve.outputs.siyuan_hash }}
+      ANDROID_HASH: ${{ needs.resolve.outputs.android_hash }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: image-*
+          path: images
+          merge-multiple: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: signed-android
+          path: release
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: macos
+          path: release
+      - name: Publish multi-arch image to GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for arch in amd64 arm64; do
+            docker load -i "images/image-$arch.tar.gz"
+            tag="$IMAGE:$VERSION-$arch-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            docker tag "siyuan-build:$arch" "$tag"
+            docker push "$tag"
+          done
+          docker buildx imagetools create --tag "$IMAGE:$VERSION" \
+            "$IMAGE:$VERSION-amd64-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            "$IMAGE:$VERSION-arm64-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker buildx imagetools inspect --raw "$IMAGE:$VERSION" | \
+            jq -e '([.manifests[].platform | select(.os == "linux") | .architecture] | sort) == ["amd64", "arm64"]'
+          image_digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" | awk '$1 == "Digest:" && !seen++ {print $2}')
+          [[ $image_digest =~ ^sha256:[a-f0-9]{64}$ ]]
+          echo "IMAGE_DIGEST=$image_digest" >> "$GITHUB_ENV"
+      - name: Publish Release and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd release
+          sha256sum -- *.apk *.dmg > SHA256SUMS
+          jq -n --arg version "$VERSION" --arg siyuan "$SIYUAN_SHA" --arg android "$ANDROID_SHA" \
+            --arg patch "$PATCH_SHA" --arg siyuan_hash "$SIYUAN_HASH" --arg android_hash "$ANDROID_HASH" \
+            --arg image "$IMAGE@$IMAGE_DIGEST" --arg workflow "$GITHUB_SHA" \
+            '{version:$version,siyuan:$siyuan,"siyuan-android":$android,patch:$patch,"siyuan.patch":$siyuan_hash,"siyuan-android.patch":$android_hash,image:$image,workflow:$workflow}' > sources.json
+          {
+            printf 'Built from source: %s\n\n' "$VERSION"
+            printf '* [SiYuan](https://github.com/siyuan-note/siyuan/tree/%s)\n' "$SIYUAN_SHA"
+            printf '* [Android](https://github.com/siyuan-note/siyuan-android/tree/%s)\n' "$ANDROID_SHA"
+            printf '* [Patch diff](https://github.com/demoshang/siyuan-patch/tree/%s/patches)\n' "$PATCH_SHA"
+            printf '* [CI](%s/%s/actions/runs/%s)\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+            printf '\nDocker: `%s:%s` (linux/amd64 and linux/arm64)\n\n' "$IMAGE" "$VERSION"
+            printf 'Digest: `%s@%s`\n\n' "$IMAGE" "$IMAGE_DIGEST"
+            printf 'macOS: ad-hoc signed, not notarized. See README before opening.\n'
+          } > "$RUNNER_TEMP/release-notes.md"
+          # Use a fork-only tag: GitHub forks share upstream git objects and release tag names.
+          tag="build-$VERSION"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            [[ $(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft) == true ]]
+            gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber *.apk *.dmg SHA256SUMS sources.json
+          else
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft \
+              --title "SiYuan Patch $VERSION" --notes-file "$RUNNER_TEMP/release-notes.md" \
+              *.apk *.dmg SHA256SUMS sources.json
+          fi
+          latest=false
+          if [[ $(gh api repos/demoshang/siyuan-patch/releases/latest --jq .tag_name) == "$VERSION" ]]; then
+            latest=true
+          fi
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest="$latest"

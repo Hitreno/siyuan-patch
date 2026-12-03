@@ -1,0 +1,16 @@
+services:
+  siyuan:
+    image: ghcr.io/hitreno/siyuan-patch:${SIYUAN_VERSION:-v3.8.12}
+    restart: unless-stopped
+    environment:
+      SIYUAN_ACCESS_AUTH_CODE: ${SIYUAN_ACCESS_AUTH_CODE:?Set an access code}
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      TZ: ${TZ:-UTC}
+    expose:
+      - "6806"
+    volumes:
+      - workspace:/siyuan/workspace
+
+volumes:
+  workspace:
